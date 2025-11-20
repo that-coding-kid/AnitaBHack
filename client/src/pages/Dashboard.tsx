@@ -1,4 +1,6 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { io, Socket } from "socket.io-client";
 import DashboardHeader from "@/components/DashboardHeader";
 import StatsCard from "@/components/StatsCard";
 import TrendsChart from "@/components/TrendsChart";
@@ -7,75 +9,122 @@ import RecentCallsTable from "@/components/RecentCallsTable";
 import AlertFeedSidebar, { type Alert } from "@/components/AlertFeedSidebar";
 import EmergencyAlertModal from "@/components/EmergencyAlertModal";
 import { Phone, AlertTriangle, TrendingUp } from "lucide-react";
+import { useToast } from "@/hooks/use-toast";
+import { apiRequest } from "@/lib/queryClient";
 
-//todo: remove mock functionality
-const mockAlerts: Alert[] = [
-  { 
-    id: '1', 
-    timestamp: '2:45 PM', 
-    severity: 5, 
-    village: 'Dharampur', 
-    category: 'Maternal',
-    phoneNumber: '+91 98765 43210',
-    villageName: 'Dharampur',
-    severityLevel: 5,
-    emergencyReason: 'Heavy bleeding reported after childbirth, requires immediate medical attention'
-  },
-  { 
-    id: '2', 
-    timestamp: '2:30 PM', 
-    severity: 4, 
-    village: 'Khanpur', 
-    category: 'Infant',
-    phoneNumber: '+91 98765 43211',
-    villageName: 'Khanpur',
-    severityLevel: 4,
-    emergencyReason: 'High fever in infant, unresponsive to home remedies'
-  },
-  { 
-    id: '3', 
-    timestamp: '1:15 PM', 
-    severity: 4, 
-    village: 'Rampur', 
-    category: 'Maternal',
-    phoneNumber: '+91 98765 43212',
-    villageName: 'Rampur',
-    severityLevel: 4,
-    emergencyReason: 'Severe abdominal pain during pregnancy'
-  },
-];
+interface DashboardStats {
+  callsToday: number;
+  activeAlerts: number;
+  avgResponseTime: string;
+  categoryBreakdown: Array<{
+    label: string;
+    count: number;
+    percentage: number;
+  }>;
+  trends: Array<{ name: string; calls: number }>;
+}
 
-//todo: remove mock functionality
-const mockCallData = [
-  { id: '1', time: '2:45 PM', category: 'Maternal', severity: 5, status: 'Pending' },
-  { id: '2', time: '2:30 PM', category: 'Infant', severity: 4, status: 'Pending' },
-  { id: '3', time: '1:15 PM', category: 'Maternal', severity: 4, status: 'Pending' },
-  { id: '4', time: '12:50 PM', category: 'General', severity: 2, status: 'Resolved' },
-  { id: '5', time: '11:30 AM', category: 'Menstrual', severity: 1, status: 'Resolved' },
-];
+interface CallRecord {
+  id: string;
+  time: string;
+  category: string;
+  severity: number;
+  status: string;
+}
 
-//todo: remove mock functionality
-const mockTrendsData = [
-  { name: '6 AM', calls: 12 },
-  { name: '9 AM', calls: 19 },
-  { name: '12 PM', calls: 28 },
-  { name: '3 PM', calls: 35 },
-  { name: '6 PM', calls: 22 },
-  { name: 'Now', calls: 11 },
-];
-
-//todo: remove mock functionality
-const mockCategoryData = [
-  { label: 'Maternal', count: 45, percentage: 42, color: 'hsl(var(--chart-1))' },
-  { label: 'Infant', count: 32, percentage: 30, color: 'hsl(var(--chart-2))' },
-  { label: 'Menstrual', count: 18, percentage: 17, color: 'hsl(var(--chart-3))' },
-  { label: 'General', count: 12, percentage: 11, color: 'hsl(var(--chart-4))' },
-];
+let socket: Socket | null = null;
 
 export default function Dashboard() {
   const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
   const [isAlertModalOpen, setIsAlertModalOpen] = useState(false);
-  const [alerts, setAlerts] = useState<Alert[]>(mockAlerts);
+  const { toast } = useToast();
+  const queryClient = useQueryClient();
+
+  // Fetch dashboard stats
+  const { data: stats } = useQuery<DashboardStats>({
+    queryKey: ['/api/dashboard/stats'],
+    refetchInterval: 30000, // Refresh every 30 seconds
+  });
+
+  // Fetch pending alerts
+  const { data: alerts = [] } = useQuery<Alert[]>({
+    queryKey: ['/api/alerts'],
+    refetchInterval: 10000, // Refresh every 10 seconds
+  });
+
+  // Fetch recent calls
+  const { data: recentCalls = [] } = useQuery<CallRecord[]>({
+    queryKey: ['/api/calls/recent'],
+    refetchInterval: 15000, // Refresh every 15 seconds
+  });
+
+  // Mutation to resolve alerts
+  const resolveAlertMutation = useMutation({
+    mutationFn: async (alertId: string) => {
+      return await apiRequest(`/api/alerts/${alertId}/resolve`, {
+        method: 'POST',
+      });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['/api/alerts'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/dashboard/stats'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/calls/recent'] });
+      toast({
+        title: "Alert Resolved",
+        description: "The emergency alert has been marked as responded.",
+      });
+    },
+    onError: () => {
+      toast({
+        title: "Error",
+        description: "Failed to resolve alert. Please try again.",
+        variant: "destructive",
+      });
+    },
+  });
+
+  // Setup WebSocket for real-time emergency alerts
+  useEffect(() => {
+    // Connect to Socket.IO server
+    socket = io(window.location.origin, {
+      transports: ['websocket', 'polling'],
+    });
+
+    socket.on('connect', () => {
+      console.log('WebSocket connected');
+    });
+
+    socket.on('emergency_alert', (newAlert: Alert) => {
+      console.log('Emergency alert received:', newAlert);
+      
+      // Invalidate queries to refresh data
+      queryClient.invalidateQueries({ queryKey: ['/api/alerts'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/dashboard/stats'] });
+      
+      // Show toast notification
+      toast({
+        title: "Emergency Alert!",
+        description: `New emergency from ${newAlert.villageName || newAlert.village}`,
+        variant: "destructive",
+      });
+      
+      // Auto-open modal for emergency
+      setSelectedAlert(newAlert);
+      setIsAlertModalOpen(true);
+    });
+
+    socket.on('disconnect', () => {
+      console.log('WebSocket disconnected');
+    });
+
+    // Cleanup on unmount
+    return () => {
+      if (socket) {
+        socket.disconnect();
+        socket = null;
+      }
+    };
+  }, [queryClient, toast]);
 
   const handleViewAlert = (alert: Alert) => {
     setSelectedAlert(alert);
@@ -83,8 +132,7 @@ export default function Dashboard() {
   };
 
   const handleMarkResolved = (alertId: string) => {
-    console.log('Marking alert as resolved:', alertId);
-    setAlerts(alerts.filter(a => a.id !== alertId));
+    resolveAlertMutation.mutate(alertId);
     setIsAlertModalOpen(false);
     setSelectedAlert(null);
   };
@@ -102,7 +150,7 @@ export default function Dashboard() {
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
               <StatsCard
                 title="Calls Today"
-                value={127}
+                value={stats?.callsToday ?? 0}
                 trend={{ value: 12, isPositive: true }}
                 icon={Phone}
               />
@@ -114,7 +162,7 @@ export default function Dashboard() {
               />
               <StatsCard
                 title="Avg Response Time"
-                value="8 min"
+                value={stats?.avgResponseTime ?? "N/A"}
                 trend={{ value: 15, isPositive: true }}
                 icon={TrendingUp}
               />
@@ -122,15 +170,17 @@ export default function Dashboard() {
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               <TrendsChart 
-                data={mockTrendsData}
+                data={stats?.trends ?? []}
                 onFilterChange={(filter) => console.log('Filter changed:', filter)}
               />
-              <CategoryBreakdownChart data={mockCategoryData} />
+              <CategoryBreakdownChart 
+                data={stats?.categoryBreakdown ?? []} 
+              />
             </div>
 
             <div className="space-y-4">
               <h2 className="text-xl font-medium">Recent Calls</h2>
-              <RecentCallsTable calls={mockCallData} />
+              <RecentCallsTable calls={recentCalls} />
             </div>
           </div>
         </div>
